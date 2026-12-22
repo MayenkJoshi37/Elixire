@@ -3,15 +3,22 @@ const input = document.getElementById("user-input");
 const sendBtn = document.getElementById("send-btn");
 const langDisplay = document.getElementById("lang-display");
 
-function bubble(sender, text, isUser) {
+function escapeHtml(value) {
+    const div = document.createElement("div");
+    div.textContent = value;
+    return div.innerHTML;
+}
+
+function bubble(sender, content, isUser) {
     const div = document.createElement("div");
     div.className = `p-5 rounded-2xl max-w-[80%] bubble-pop shadow ${
-        isUser 
-        ? "ml-auto bg-white text-gray-900"
-        : "bg-white/10 text-white backdrop-blur-lg border border-white/10"
+        isUser
+            ? "ml-auto bg-white text-gray-900"
+            : "bg-white/10 text-white backdrop-blur-lg border border-white/10"
     }`;
 
-    div.innerHTML = `<strong>${sender}:</strong><br>${text}`;
+    const bodyHtml = isUser ? escapeHtml(content) : content;
+    div.innerHTML = `<strong>${escapeHtml(sender)}:</strong><br>${bodyHtml}`;
     chatBox.appendChild(div);
     chatBox.scrollTop = chatBox.scrollHeight;
 }
@@ -36,28 +43,34 @@ async function sendMessage() {
 
     bubble("You", text, true);
     input.value = "";
-
     typing();
     sendBtn.disabled = true;
 
-    const resp = await fetch("/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text })
-    });
+    try {
+        const resp = await fetch("/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: text })
+        });
+        const data = await resp.json().catch(() => ({}));
 
-    stopTyping();
-    sendBtn.disabled = false;
+        if (!resp.ok || !data.success) {
+            bubble("Assistant", escapeHtml(data.error || "Unable to process that request."), false);
+            return;
+        }
 
-    const data = await resp.json();
-    if (data.success) {
         langDisplay.classList.remove("hidden");
         langDisplay.innerText = `Detected Language: ${data.original_language}`;
         bubble("Assistant", data.answer, false);
+    } catch {
+        bubble("Assistant", "Could not reach the server. Please try again.", false);
+    } finally {
+        stopTyping();
+        sendBtn.disabled = false;
     }
 }
 
 sendBtn.onclick = sendMessage;
-input.addEventListener("keydown", e => {
+input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") sendMessage();
 });
