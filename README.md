@@ -6,10 +6,6 @@ The assistant helps pharmacists understand and use the software through **short,
 
 > Developed as part of an industry–academia collaboration.
 
-## Live Demo
-
-**https://elixire-deploy.onrender.com**
-
 ---
 
 ## Overview
@@ -110,13 +106,12 @@ Final Response
 | Component              | Technology                       |
 | ---------------------- | -------------------------------- |
 | Backend                | Python, Flask                    |
-| LLM                    | Groq                             |
-| Embeddings             | Gemini                           |
+| LLM                    | Groq (`langchain-groq`)          |
+| Embeddings             | Google Gemini (`gemini-embedding-001`) |
 | Vector Database        | ChromaDB                         |
-| Embedding Model        | BGE-large / SentenceTransformers |
-| Frontend               | React                            |
+| Frontend               | HTML, CSS, JavaScript (Flask templates) |
 | Environment Management | `.env`                           |
-| Deployment             | Render                           |
+| Deployment             | Render (Gunicorn)                |
 
 ---
 

@@ -1,44 +1,54 @@
-# app.py
+from functools import lru_cache
+import json
 import os
 import re
-import json
-import zipfile
 import shutil
 import tempfile
 import threading
-from typing import Optional, List
-import requests
+import zipfile
+from typing import List, Optional
+
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq as groq
-from langchain_core.messages import HumanMessage, SystemMessage
 from google import genai
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_groq import ChatGroq
+import requests
 
 load_dotenv()
 
-# --- Gemini embedding client setup ---
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if not GEMINI_API_KEY:
-    raise RuntimeError("Please set GEMINI_API_KEY in your environment (.env or export).")
-client = genai.Client(api_key=GEMINI_API_KEY)
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
-
-# --- Chroma DB config (lazy loaded) ---
 CHROMA_PATH = os.getenv("CHROMA_PATH", "./chroma_db")
 CHROMA_DB_DOWNLOAD_URL = os.getenv("CHROMA_DB_DOWNLOAD_URL")
 CHROMA_DB_DRIVE_FILE_ID = os.getenv("CHROMA_DB_DRIVE_FILE_ID")
 CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME", "elixire_docs_bge_large")
 
-# Internal lazy references
 _vector_db = None
 _collection = None
 _chroma_lock = threading.Lock()
 
-# --- GROQ LLM setup (unchanged) ---
-llm_groq = groq(model_name=os.getenv("GROQ_MODEL_NAME", "openai/gpt-oss-120b"), api_key=os.getenv("GROQ_API_KEY"))
 
-# --- Helper: Download & extract chroma_db (copied/robust) ---
+@lru_cache(maxsize=1)
+def _get_genai_client():
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Please set GEMINI_API_KEY in your environment (.env or export).")
+    return genai.Client(api_key=api_key)
+
+
+@lru_cache(maxsize=1)
+def _get_groq_llm():
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError("Please set GROQ_API_KEY in your environment (.env or export).")
+    return ChatGroq(
+        model_name=os.getenv("GROQ_MODEL_NAME", "openai/gpt-oss-120b"),
+        api_key=api_key,
+    )
+
+
 def _is_chroma_present(path: str) -> bool:
     return os.path.isdir(path) and len(os.listdir(path)) > 0
+
 
 def _save_stream_to_file(resp, dest_path: str):
     with open(dest_path, "wb") as f:
@@ -46,75 +56,53 @@ def _save_stream_to_file(resp, dest_path: str):
             if chunk:
                 f.write(chunk)
 
+
 def _download_from_google_drive(file_id: str, dest: str, session: Optional[requests.Session] = None):
     if session is None:
         session = requests.Session()
-    URL = "https://docs.google.com/uc?export=download"
-    resp = session.get(URL, params={"id": file_id}, stream=True, timeout=60)
-    token = None
-    for k, v in resp.cookies.items():
-        if k.startswith("download_warning"):
-            token = v
-            break
+    url = "https://docs.google.com/uc?export=download"
+    resp = session.get(url, params={"id": file_id}, stream=True, timeout=60)
+    token = next((v for k, v in resp.cookies.items() if k.startswith("download_warning")), None)
     if token:
-        resp = session.get(URL, params={"id": file_id, "confirm": token}, stream=True, timeout=60)
+        resp = session.get(url, params={"id": file_id, "confirm": token}, stream=True, timeout=60)
     resp.raise_for_status()
     _save_stream_to_file(resp, dest)
+
 
 def _download_url_to_file(url: str, dest: str):
     session = requests.Session()
     if "drive.google.com" in url and "uc?export=download" not in url:
-        import re
-        m = re.search(r"/d/([a-zA-Z0-9_-]+)", url)
-        if m:
-            file_id = m.group(1)
-            return _download_from_google_drive(file_id, dest, session=session)
+        match = re.search(r"/d/([a-zA-Z0-9_-]+)", url)
+        if match:
+            return _download_from_google_drive(match.group(1), dest, session=session)
     resp = session.get(url, stream=True, timeout=60)
     resp.raise_for_status()
     _save_stream_to_file(resp, dest)
 
+
 def ensure_chroma_db_available():
-    """
-    Download & extract chroma_db into CHROMA_PATH if not already present.
-    Safe to call multiple times.
-    """
     if _is_chroma_present(CHROMA_PATH):
-        print(f"[Chroma] Found existing ChromaDB at {CHROMA_PATH}")
         return
 
-    # Determine download URL
     download_url = CHROMA_DB_DOWNLOAD_URL
     if not download_url and CHROMA_DB_DRIVE_FILE_ID:
         download_url = f"https://docs.google.com/uc?export=download&id={CHROMA_DB_DRIVE_FILE_ID}"
 
     if not download_url:
-        print("[Chroma] No CHROMA_DB_DOWNLOAD_URL or CHROMA_DB_DRIVE_FILE_ID set; skipping download.")
         return
 
-    print(f"[Chroma] Will attempt to download ChromaDB from: {download_url}")
     tmp_dir = tempfile.mkdtemp()
     try:
         zip_path = os.path.join(tmp_dir, "chroma_db.zip")
-        print(f"[Chroma] Downloading to temporary file: {zip_path} ...")
         _download_url_to_file(download_url, zip_path)
-
-        print(f"[Chroma] Extracting {zip_path} -> {CHROMA_PATH} ...")
         os.makedirs(CHROMA_PATH, exist_ok=True)
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(CHROMA_PATH)
-        print("[Chroma] Extraction complete.")
     finally:
-        try:
-            shutil.rmtree(tmp_dir)
-        except Exception:
-            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-# --- Lazy init for PersistentClient and collection ---
+
 def _init_chroma_if_needed():
-    """
-    Thread-safe initialization of vector_db and collection.
-    Returns the collection or None on failure.
-    """
     global _vector_db, _collection
     if _collection is not None:
         return _collection
@@ -123,7 +111,6 @@ def _init_chroma_if_needed():
         if _collection is not None:
             return _collection
 
-        # Try to ensure DB files exist (download if configured)
         try:
             ensure_chroma_db_available()
         except Exception as e:
@@ -131,22 +118,24 @@ def _init_chroma_if_needed():
 
         try:
             import chromadb
+
             _vector_db = chromadb.PersistentClient(path=CHROMA_PATH)
-            _collection = _vector_db.get_or_create_collection(name=CHROMA_COLLECTION_NAME, metadata={"hnsw:space": "cosine"})
-            print(f"[Info] Initialized Chroma PersistentClient at {CHROMA_PATH}")
+            _collection = _vector_db.get_or_create_collection(
+                name=CHROMA_COLLECTION_NAME,
+                metadata={"hnsw:space": "cosine"},
+            )
         except Exception as e:
             print(f"[Chroma] Error initializing PersistentClient: {e}")
             _vector_db = None
             _collection = None
     return _collection
 
-# --- Embedding helpers (unchanged) ---
+
 def _extract_numeric_list(obj):
     while isinstance(obj, (list, tuple)) and len(obj) == 1:
         obj = obj[0]
-    if isinstance(obj, (list, tuple)):
-        if all(isinstance(x, (int, float)) for x in obj):
-            return [float(x) for x in obj]
+    if isinstance(obj, (list, tuple)) and all(isinstance(x, (int, float)) for x in obj):
+        return [float(x) for x in obj]
     if hasattr(obj, "values"):
         try:
             return _extract_numeric_list(obj.values)
@@ -157,47 +146,48 @@ def _extract_numeric_list(obj):
             return _extract_numeric_list(obj.value)
         except Exception:
             pass
+
     numeric = []
-    def _r(x):
+
+    def _collect(x):
         if isinstance(x, (int, float)):
-            numeric.append(float(x)); return
-        if isinstance(x, (list, tuple)):
-            for y in x: _r(y); return
-        if isinstance(x, dict):
-            for v in x.values(): _r(v); return
-        if hasattr(x, "values"): _r(x.values); return
-        if hasattr(x, "value"): _r(x.value); return
-    _r(obj)
+            numeric.append(float(x))
+        elif isinstance(x, (list, tuple)):
+            for item in x:
+                _collect(item)
+        elif isinstance(x, dict):
+            for val in x.values():
+                _collect(val)
+        elif hasattr(x, "values"):
+            _collect(x.values)
+        elif hasattr(x, "value"):
+            _collect(x.value)
+
+    _collect(obj)
     return numeric
 
+
 def embed_text(text: str):
-    resp = client.models.embed_content(model=EMBEDDING_MODEL, contents=text)
+    resp = _get_genai_client().models.embed_content(model=EMBEDDING_MODEL, contents=text)
     embeddings = getattr(resp, "embeddings", None)
+    if embeddings is None and isinstance(resp, dict):
+        embeddings = resp.get("embeddings")
     if embeddings is None:
-        try:
-            embeddings = resp.get("embeddings")
-        except Exception:
-            embeddings = None
-    if embeddings is None:
-        raise RuntimeError("Gemini did not return embeddings for the query. Resp repr: " + repr(resp))
-    if isinstance(embeddings, (list, tuple)) and (len(embeddings) == 0):
+        raise RuntimeError("Gemini did not return embeddings for the query.")
+    if isinstance(embeddings, (list, tuple)) and len(embeddings) == 0:
         return []
     if isinstance(embeddings, (list, tuple)) and all(isinstance(x, (int, float)) for x in embeddings):
         return [float(x) for x in embeddings]
-    first = embeddings[0]
-    vec = _extract_numeric_list(first)
+
+    vec = _extract_numeric_list(embeddings[0])
     if not vec:
-        raise RuntimeError("Could not parse embedding returned by Gemini (unexpected structure).")
+        raise RuntimeError("Could not parse embedding returned by Gemini.")
     return vec
 
-# --- Public functions used by web_server.py ---
+
 def get_relevant_chunks(query: str, n_results: int = 1) -> List[str]:
-    """Retrieve context chunks from ChromaDB using Gemini embeddings.
-    Lazy-initializes chroma if needed.
-    """
     coll = _init_chroma_if_needed()
     if coll is None:
-        print("[Chroma] Collection not available, returning empty context.")
         return []
 
     try:
@@ -208,27 +198,18 @@ def get_relevant_chunks(query: str, n_results: int = 1) -> List[str]:
 
     try:
         results = coll.query(query_embeddings=[query_embedding], n_results=n_results)
-        docs = []
-        try:
-            docs = results.get("documents", [[]])[0]
-        except Exception:
-            if "documents" in results and results["documents"]:
-                docs = results["documents"][0]
+        docs = results.get("documents", [[]])[0] if isinstance(results, dict) else []
         return docs or []
     except Exception as e:
         print(f"[Chroma] Query failed: {e}")
         return []
 
+
 def generate_response(user_message: str, context_chunks: list) -> str:
     context = "\n\n".join(context_chunks)
     system_prompt = f"""
-    You are the Elixire Assistant — a helpful chatbot inside Elixire, a pharmacy management solution.
-    Your job is to give users a simple, concise and clear answer.
-    Follow these rules for answering:
-
-    GOAL:
-    - Give clear, accurate, and concise answers for non-technical users.
-    - Entire response must be short and skimmable
+    You are the Elixire Assistant - a helpful chatbot inside Elixire, a pharmacy management solution.
+    Give users a simple, concise, and clear answer based strictly on the provided context.
 
     STRUCTURE:
     1. Provide numbered, actionable steps.
@@ -238,10 +219,6 @@ def generate_response(user_message: str, context_chunks: list) -> str:
     - Base your answer strictly on the provided context.
     - If the query is ambiguous, state one simple assumption before answering.
     - Never invent features or information not present in the context.
-
-    STYLE:
-    - Professional, friendly, plain language.
-    - Avoid jargon (or explain briefly if used).
     - Never provide medical, legal, or regulatory advice.
 
     Context:
@@ -252,21 +229,14 @@ def generate_response(user_message: str, context_chunks: list) -> str:
         SystemMessage(content=system_prompt),
         HumanMessage(content=user_message),
     ]
+    return _get_groq_llm().invoke(messages).content
 
-    print(f"\n--- Sending prompt to GROQ ---")
-    return llm_groq.invoke(messages).content
 
 def format_llm_output(response: str) -> str:
-    # Remove <think>...</think>
     response = re.sub(r"<think>.*?</think>", "", response, flags=re.DOTALL)
-
-    # Convert ANSI bold to <strong>
     response = re.sub(r"\x1b\[1m(.*?)\x1b\[0m", r"<strong>\1</strong>", response)
-
-    # Convert **bold** to <strong>
     response = re.sub(r"\*\*(.*?)\*\*", r"<strong>\1</strong>", response)
 
-    # Format numbered lists
     lines = response.split("\n")
     formatted = []
     in_list = False
@@ -308,15 +278,19 @@ def preprocess_user_query(user_message: str) -> dict:
         SystemMessage(content=system_prompt),
         HumanMessage(content=user_message),
     ]
-    raw_response = llm_groq.invoke(messages).content
+    raw_response = _get_groq_llm().invoke(messages).content.strip()
+    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw_response, re.DOTALL)
+    if fence:
+        raw_response = fence.group(1).strip()
+
     try:
         return json.loads(raw_response)
     except json.JSONDecodeError:
-        print("[Warning] Groq did not return valid JSON, falling back.")
         return {
             "user_query_eng": user_message,
             "user_original_query_lang": "en",
         }
+
 
 def normalize_lang_code(lang: str) -> str:
     lang = lang.strip().lower()
@@ -334,15 +308,12 @@ def normalize_lang_code(lang: str) -> str:
     }
     return mapping.get(lang, lang.capitalize())
 
+
 def postprocess_answer(answer_eng: str, target_lang: str) -> str:
-    """
-    Step 3: Translate the English answer back into the user's original language (if not English).
-    """
     target_lang = normalize_lang_code(target_lang)
     if target_lang == "English":
         return answer_eng
 
-    # Updated prompt: enforce simple, easy-to-understand language
     system_prompt = f"""
     You are a translator.
     Convert the following English text into {target_lang}.
@@ -358,7 +329,7 @@ def postprocess_answer(answer_eng: str, target_lang: str) -> str:
     ]
 
     try:
-        return llm_groq.invoke(messages).content
+        return _get_groq_llm().invoke(messages).content
     except Exception as e:
         print(f"[Warning] Translation failed: {e}")
         return answer_eng
