@@ -22,7 +22,7 @@ jobs:
           pip install Flask python-dotenv requests langchain-core langchain-groq google-genai pytest
 
       - name: Syntax check
-        run: python -m py_compile app.py web_server.py
+        run: python -m compileall -q app.py web_server.py elixire tests
 
       - name: Run tests
         run: pytest -v
